@@ -35,7 +35,7 @@ enum {
     DS4_CUDA_ATTENTION_SCORE_CAP = 8192u,
     DS4_CUDA_ATTENTION_RAW_SCORE_CAP = 256u,
     DS4_CUDA_TOPK_MERGE_GROUP = 8u,
-    DS4_CUDA_STREAM_EXPERT_DEFAULT = 8u * 64u,
+    DS4_CUDA_STREAM_EXPERT_DEFAULT = 8u * 160u,
     DS4_CUDA_STREAM_EXPERT_MAX = 61u * 384u
 };
 
@@ -219,6 +219,7 @@ static void *g_stream_selected_stage_raw[4];
 static void *g_stream_selected_stage[4];
 static cudaEvent_t g_stream_selected_stage_event[4];
 static uint64_t g_stream_selected_stage_bytes;
+static uint64_t g_stream_selected_stage_cursor;
 static cudaStream_t g_stream_selected_upload_stream;
 
 static int cuda_ok(cudaError_t err, const char *what);
@@ -228,7 +229,7 @@ static const char *cuda_model_range_ptr_from_fd(
         uint64_t bytes,
         const char *what);
 static const char *cuda_model_direct_fallback_ptr(const void *model_map, uint64_t offset);
-static int cuda_model_copy_to_device_streamed(
+static int cuda_model_copy_to_device_streamed_queued(
         char *dst,
         const void *model_map,
         uint64_t model_size,
@@ -1702,10 +1703,40 @@ static void cuda_stream_selected_stage_release(void) {
         }
     }
     g_stream_selected_stage_bytes = 0;
+    g_stream_selected_stage_cursor = 0;
     if (g_stream_selected_upload_stream) {
         (void)cudaStreamDestroy(g_stream_selected_upload_stream);
         g_stream_selected_upload_stream = NULL;
     }
+}
+
+static int cuda_stream_selected_upload_stream_ensure(void) {
+    if (g_stream_selected_upload_stream) return 1;
+    cudaError_t err = cudaStreamCreateWithFlags(&g_stream_selected_upload_stream,
+                                                cudaStreamNonBlocking);
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                "ds4: CUDA streaming selected upload stream creation failed: %s\n",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return 1;
+}
+
+static int cuda_stream_selected_upload_sync(const char *what) {
+    if (!g_stream_selected_upload_stream) return 1;
+    cudaError_t err = cudaStreamSynchronize(g_stream_selected_upload_stream);
+    g_stream_selected_stage_cursor = 0;
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                "ds4: CUDA streaming selected upload sync failed for %s: %s\n",
+                what ? what : "expert",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return 1;
 }
 
 static int cuda_stream_selected_stage_pool_alloc(uint64_t bytes) {
@@ -1722,17 +1753,8 @@ static int cuda_stream_selected_stage_pool_alloc(uint64_t bytes) {
         }
     }
     g_stream_selected_stage_bytes = 0;
-    if (!g_stream_selected_upload_stream) {
-        cudaError_t err = cudaStreamCreateWithFlags(&g_stream_selected_upload_stream,
-                                                    cudaStreamNonBlocking);
-        if (err != cudaSuccess) {
-            fprintf(stderr,
-                    "ds4: CUDA streaming selected upload stream creation failed: %s\n",
-                    cudaGetErrorString(err));
-            (void)cudaGetLastError();
-            return 0;
-        }
-    }
+    g_stream_selected_stage_cursor = 0;
+    if (!cuda_stream_selected_upload_stream_ensure()) return 0;
     for (size_t i = 0; i < 4; i++) {
         cudaError_t err = cudaMallocHost(&g_stream_selected_stage_raw[i],
                                          (size_t)bytes);
@@ -1986,29 +2008,44 @@ static int cuda_stream_expert_cache_copy_to_compact(
         uint32_t compact_slot,
         char *compact_gate,
         char *compact_up,
-        char *compact_down) {
+        char *compact_down,
+        int sync_after) {
     const uint64_t gate_src = (uint64_t)cache_slot * cache->gate_expert_bytes;
     const uint64_t down_src = (uint64_t)cache_slot * cache->down_expert_bytes;
     const uint64_t gate_dst = (uint64_t)compact_slot * cache->gate_expert_bytes;
     const uint64_t down_dst = (uint64_t)compact_slot * cache->down_expert_bytes;
-    return cuda_ok(cudaMemcpy(compact_gate + gate_dst,
-                              cache->gate_ptr + gate_src,
-                              (size_t)cache->gate_expert_bytes,
-                              cudaMemcpyDeviceToDevice),
-                   "streaming selected gate cache copy") &&
-           cuda_ok(cudaMemcpy(compact_up + gate_dst,
+    if (!cuda_stream_selected_upload_stream_ensure()) return 0;
+    cudaError_t err = cudaMemcpyAsync(compact_gate + gate_dst,
+                                      cache->gate_ptr + gate_src,
+                                      (size_t)cache->gate_expert_bytes,
+                                      cudaMemcpyDeviceToDevice,
+                                      g_stream_selected_upload_stream);
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(compact_up + gate_dst,
                               cache->up_ptr + gate_src,
                               (size_t)cache->gate_expert_bytes,
-                              cudaMemcpyDeviceToDevice),
-                   "streaming selected up cache copy") &&
-           cuda_ok(cudaMemcpy(compact_down + down_dst,
+                              cudaMemcpyDeviceToDevice,
+                              g_stream_selected_upload_stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(compact_down + down_dst,
                               cache->down_ptr + down_src,
                               (size_t)cache->down_expert_bytes,
-                              cudaMemcpyDeviceToDevice),
-                   "streaming selected down cache copy");
+                              cudaMemcpyDeviceToDevice,
+                              g_stream_selected_upload_stream);
+    }
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                "ds4: CUDA streaming selected cache copy failed: %s\n",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return sync_after ?
+        cuda_stream_selected_upload_sync("selected cache copy") : 1;
 }
 
-static int cuda_stream_expert_cache_load_slot(
+static int cuda_stream_expert_cache_load_slot_impl(
         cuda_stream_expert_cache *cache,
         const void *model_map,
         uint64_t model_size,
@@ -2020,7 +2057,8 @@ static int cuda_stream_expert_cache_load_slot(
         uint64_t up_offset,
         uint64_t down_offset,
         uint64_t gate_expert_bytes,
-        uint64_t down_expert_bytes) {
+        uint64_t down_expert_bytes,
+        int sync_after) {
     const uint64_t gate_src =
         gate_offset + (uint64_t)expert * gate_expert_bytes;
     const uint64_t up_src =
@@ -2029,24 +2067,25 @@ static int cuda_stream_expert_cache_load_slot(
         down_offset + (uint64_t)expert * down_expert_bytes;
     const uint64_t gate_dst = (uint64_t)slot * gate_expert_bytes;
     const uint64_t down_dst = (uint64_t)slot * down_expert_bytes;
-    if (!cuda_model_copy_to_device_streamed(cache->gate_ptr + gate_dst,
-                                            model_map,
-                                            model_size,
-                                            gate_src,
-                                            gate_expert_bytes,
-                                            "cached moe_gate") ||
-        !cuda_model_copy_to_device_streamed(cache->up_ptr + gate_dst,
-                                            model_map,
-                                            model_size,
-                                            up_src,
-                                            gate_expert_bytes,
-                                            "cached moe_up") ||
-        !cuda_model_copy_to_device_streamed(cache->down_ptr + down_dst,
-                                            model_map,
-                                            model_size,
-                                            down_src,
-                                            down_expert_bytes,
-                                            "cached moe_down")) {
+    if (!cuda_model_copy_to_device_streamed_queued(cache->gate_ptr + gate_dst,
+                                                   model_map,
+                                                   model_size,
+                                                   gate_src,
+                                                   gate_expert_bytes,
+                                                   "cached moe_gate") ||
+        !cuda_model_copy_to_device_streamed_queued(cache->up_ptr + gate_dst,
+                                                   model_map,
+                                                   model_size,
+                                                   up_src,
+                                                   gate_expert_bytes,
+                                                   "cached moe_up") ||
+        !cuda_model_copy_to_device_streamed_queued(cache->down_ptr + down_dst,
+                                                   model_map,
+                                                   model_size,
+                                                   down_src,
+                                                   down_expert_bytes,
+                                                   "cached moe_down") ||
+        (sync_after && !cuda_stream_selected_upload_sync("cached moe expert"))) {
         return 0;
     }
     cuda_stream_expert_cache_slot &entry = cache->slots[slot];
@@ -2063,6 +2102,62 @@ static int cuda_stream_expert_cache_load_slot(
     entry.down_expert_bytes = down_expert_bytes;
     entry.age = ++cache->tick;
     return 1;
+}
+
+static int cuda_stream_expert_cache_load_slot(
+        cuda_stream_expert_cache *cache,
+        const void *model_map,
+        uint64_t model_size,
+        uint32_t slot,
+        uint32_t layer,
+        uint32_t n_total_expert,
+        uint32_t expert,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    return cuda_stream_expert_cache_load_slot_impl(cache,
+                                                   model_map,
+                                                   model_size,
+                                                   slot,
+                                                   layer,
+                                                   n_total_expert,
+                                                   expert,
+                                                   gate_offset,
+                                                   up_offset,
+                                                   down_offset,
+                                                   gate_expert_bytes,
+                                                   down_expert_bytes,
+                                                   1);
+}
+
+static int cuda_stream_expert_cache_load_slot_queued(
+        cuda_stream_expert_cache *cache,
+        const void *model_map,
+        uint64_t model_size,
+        uint32_t slot,
+        uint32_t layer,
+        uint32_t n_total_expert,
+        uint32_t expert,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    return cuda_stream_expert_cache_load_slot_impl(cache,
+                                                   model_map,
+                                                   model_size,
+                                                   slot,
+                                                   layer,
+                                                   n_total_expert,
+                                                   expert,
+                                                   gate_offset,
+                                                   up_offset,
+                                                   down_offset,
+                                                   gate_expert_bytes,
+                                                   down_expert_bytes,
+                                                   0);
 }
 
 static int cuda_stream_expert_cache_seed_one(
@@ -2149,24 +2244,36 @@ static int cuda_stream_layer_expert_ranges_valid(
     return 1;
 }
 
-static int cuda_model_copy_to_device_streamed(
+static int cuda_model_copy_to_device_streamed_impl(
         char *dst,
         const void *model_map,
         uint64_t model_size,
         uint64_t offset,
         uint64_t bytes,
-        const char *what) {
+        const char *what,
+        int sync_after) {
     if (!dst || !model_map || offset > model_size || bytes > model_size - offset) {
         return 0;
     }
     if (bytes == 0) return 1;
     if (g_model_fd < 0 ||
         (g_model_fd_host_base != NULL && model_map != g_model_fd_host_base)) {
-        return cuda_ok(cudaMemcpy(dst,
-                                  (const char *)model_map + offset,
-                                  (size_t)bytes,
-                                  cudaMemcpyHostToDevice),
-                       what ? what : "stream selected expert copy");
+        if (!cuda_stream_selected_upload_stream_ensure()) return 0;
+        cudaError_t err = cudaMemcpyAsync(dst,
+                                          (const char *)model_map + offset,
+                                          (size_t)bytes,
+                                          cudaMemcpyHostToDevice,
+                                          g_stream_selected_upload_stream);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    "ds4: CUDA streaming selected copy failed for %s: %s\n",
+                    what ? what : "expert",
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            return 0;
+        }
+        return sync_after ?
+            cuda_stream_selected_upload_sync(what ? what : "stream selected expert copy") : 1;
     }
 
     const uint64_t chunk = cuda_model_copy_chunk_bytes();
@@ -2175,9 +2282,9 @@ static int cuda_model_copy_to_device_streamed(
 
     cudaError_t err = cudaSuccess;
     uint64_t copied = 0;
-    uint64_t chunk_idx = 0;
     while (copied < bytes) {
         const uint64_t n = (bytes - copied < chunk) ? (bytes - copied) : chunk;
+        const uint64_t chunk_idx = g_stream_selected_stage_cursor++;
         const uint64_t bi = chunk_idx % 4u;
         if (chunk_idx >= 4u) {
             err = cudaEventSynchronize(g_stream_selected_stage_event[bi]);
@@ -2231,19 +2338,26 @@ static int cuda_model_copy_to_device_streamed(
         cuda_model_drop_file_pages(offset + copied, n);
         cuda_model_discard_source_pages(model_map, model_size, offset + copied, n);
         copied += n;
-        chunk_idx++;
     }
 
-    err = cudaStreamSynchronize(g_stream_selected_upload_stream);
-    if (err != cudaSuccess) {
-        fprintf(stderr,
-                "ds4: CUDA streaming selected upload sync failed for %s: %s\n",
-                what ? what : "expert",
-                cudaGetErrorString(err));
-        (void)cudaGetLastError();
-        return 0;
-    }
-    return 1;
+    return sync_after ?
+        cuda_stream_selected_upload_sync(what ? what : "expert") : 1;
+}
+
+static int cuda_model_copy_to_device_streamed_queued(
+        char *dst,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t offset,
+        uint64_t bytes,
+        const char *what) {
+    return cuda_model_copy_to_device_streamed_impl(dst,
+                                                   model_map,
+                                                   model_size,
+                                                   offset,
+                                                   bytes,
+                                                   what,
+                                                   0);
 }
 
 static int cublas_ok(cublasStatus_t st, const char *what) {
@@ -3009,18 +3123,18 @@ static int cuda_stream_selected_cache_begin_compact_load(
                 const uint32_t load_slot =
                     cuda_stream_expert_cache_lru_slot(expert_cache);
                 const int append = !expert_cache->slots[load_slot].valid;
-                if (cuda_stream_expert_cache_load_slot(expert_cache,
-                                                       model_map,
-                                                       model_size,
-                                                       load_slot,
-                                                       layer,
-                                                       n_total_expert,
-                                                       (uint32_t)expert,
-                                                       gate_offset,
-                                                       up_offset,
-                                                       down_offset,
-                                                       gate_expert_bytes,
-                                                       down_expert_bytes)) {
+                if (cuda_stream_expert_cache_load_slot_queued(expert_cache,
+                                                              model_map,
+                                                              model_size,
+                                                              load_slot,
+                                                              layer,
+                                                              n_total_expert,
+                                                              (uint32_t)expert,
+                                                              gate_offset,
+                                                              up_offset,
+                                                              down_offset,
+                                                              gate_expert_bytes,
+                                                              down_expert_bytes)) {
                     if (append && expert_cache->count < expert_cache->capacity) {
                         expert_cache->count++;
                     }
@@ -3040,7 +3154,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
                             i,
                             g_stream_selected_cache.gate_ptr,
                             g_stream_selected_cache.up_ptr,
-                            g_stream_selected_cache.down_ptr);
+                            g_stream_selected_cache.down_ptr,
+                            0);
                 if (!copied_from_global_cache) {
                     cuda_stream_expert_cache_invalidate();
                     expert_cache_disabled = 1;
@@ -3053,36 +3168,51 @@ static int cuda_stream_selected_cache_begin_compact_load(
             const uint64_t up_src = up_offset + expert * gate_expert_bytes;
             const uint64_t down_src = down_offset + expert * down_expert_bytes;
             direct_loads++;
-            if (!cuda_model_copy_to_device_streamed(g_stream_selected_cache.gate_ptr + gate_dst,
-                                                    model_map,
-                                                    model_size,
-                                                    gate_src,
-                                                    gate_expert_bytes,
-                                                    "selected moe_gate") ||
-                !cuda_model_copy_to_device_streamed(g_stream_selected_cache.up_ptr + gate_dst,
-                                                    model_map,
-                                                    model_size,
-                                                    up_src,
-                                                    gate_expert_bytes,
-                                                    "selected moe_up") ||
-                !cuda_model_copy_to_device_streamed(g_stream_selected_cache.down_ptr + down_dst,
-                                                    model_map,
-                                                    model_size,
-                                                    down_src,
-                                                    down_expert_bytes,
-                                                    "selected moe_down")) {
+            if (!cuda_model_copy_to_device_streamed_queued(g_stream_selected_cache.gate_ptr + gate_dst,
+                                                           model_map,
+                                                           model_size,
+                                                           gate_src,
+                                                           gate_expert_bytes,
+                                                           "selected moe_gate") ||
+                !cuda_model_copy_to_device_streamed_queued(g_stream_selected_cache.up_ptr + gate_dst,
+                                                           model_map,
+                                                           model_size,
+                                                           up_src,
+                                                           gate_expert_bytes,
+                                                           "selected moe_up") ||
+                !cuda_model_copy_to_device_streamed_queued(g_stream_selected_cache.down_ptr + down_dst,
+                                                           model_map,
+                                                           model_size,
+                                                           down_src,
+                                                           down_expert_bytes,
+                                                           "selected moe_down")) {
                 cuda_stream_selected_cache_invalidate();
                 return strict_failure ? 0 : 1;
             }
         }
     }
 
-    if (!cuda_ok(cudaMemcpy(g_stream_selected_cache.slot_selected_ptr,
-                            slot_ids,
-                            (size_t)slot_count * sizeof(slot_ids[0]),
-                            cudaMemcpyHostToDevice),
-                 "streaming selected slot upload")) {
+    if (!cuda_stream_selected_upload_stream_ensure()) {
         cuda_stream_selected_cache_invalidate();
+        return strict_failure ? 0 : 1;
+    }
+    cudaError_t slot_err = cudaMemcpyAsync(g_stream_selected_cache.slot_selected_ptr,
+                                           slot_ids,
+                                           (size_t)slot_count * sizeof(slot_ids[0]),
+                                           cudaMemcpyHostToDevice,
+                                           g_stream_selected_upload_stream);
+    if (slot_err != cudaSuccess) {
+        fprintf(stderr,
+                "ds4: CUDA streaming selected slot upload failed: %s\n",
+                cudaGetErrorString(slot_err));
+        (void)cudaGetLastError();
+        cuda_stream_selected_cache_invalidate();
+        if (expert_cache) cuda_stream_expert_cache_invalidate();
+        return strict_failure ? 0 : 1;
+    }
+    if (!cuda_stream_selected_upload_sync("streaming selected layer")) {
+        cuda_stream_selected_cache_invalidate();
+        if (expert_cache) cuda_stream_expert_cache_invalidate();
         return strict_failure ? 0 : 1;
     }
 
@@ -11255,6 +11385,32 @@ __global__ static void moe_down_qwarp32_kernel(
     if (lane == 0) down_out[(uint64_t)pair * out_dim + row] = acc;
 }
 
+__global__ static void moe_down_iq2_qwarp32_kernel(
+        float *down_out,
+        const char *down_base,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim,
+        uint32_t n_expert) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    uint32_t pair = blockIdx.y;
+    if (row >= out_dim) return;
+    uint32_t tok = pair / n_expert;
+    uint32_t slot = pair - tok * n_expert;
+    int32_t expert_i = selected[(uint64_t)tok * n_expert + slot];
+    if (expert_i < 0) expert_i = 0;
+    const cuda_block_iq2_xxs *wr = (const cuda_block_iq2_xxs *)(down_base + (uint64_t)(uint32_t)expert_i * down_expert_bytes + (uint64_t)row * down_row_bytes);
+    const cuda_block_q8_K *xq = midq + (uint64_t)pair * midq_blocks;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_iq2_xxs_q8_K_block(wr + b, xq + b);
+    acc = quarter_warp_sum_f32(acc, lane);
+    if (lane == 0) down_out[(uint64_t)pair * out_dim + row] = acc;
+}
+
 __global__ static void moe_gate_up_mid_q4K_qwarp32_kernel(
         float *gate_out,
         float *up_out,
@@ -11456,6 +11612,33 @@ __global__ static void moe_down_q4K_sum6_qwarp32_kernel(
         const cuda_block_q8_K *xq = midq + (uint64_t)slot * midq_blocks;
         float acc = 0.0f;
         for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_q4_K_q8_K_block(wr + b, xq + b);
+        acc = quarter_warp_sum_f32(acc, lane);
+        if (lane == 0) total += acc;
+    }
+    if (lane == 0) out[row] = total;
+}
+
+__global__ static void moe_down_iq2_sum6_qwarp32_kernel(
+        float *out,
+        const char *down_base,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    if (row >= out_dim) return;
+    float total = 0.0f;
+    #pragma unroll
+    for (uint32_t slot = 0; slot < 6u; slot++) {
+        int32_t expert_i = selected[slot];
+        if (expert_i < 0) expert_i = 0;
+        const cuda_block_iq2_xxs *wr = (const cuda_block_iq2_xxs *)(down_base + (uint64_t)(uint32_t)expert_i * down_expert_bytes + (uint64_t)row * down_row_bytes);
+        const cuda_block_q8_K *xq = midq + (uint64_t)slot * midq_blocks;
+        float acc = 0.0f;
+        for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_iq2_xxs_q8_K_block(wr + b, xq + b);
         acc = quarter_warp_sum_f32(acc, lane);
         if (lane == 0) total += acc;
     }
@@ -11673,6 +11856,33 @@ __global__ static void moe_down_sorted_qwarp32_kernel(
     const cuda_block_q8_K *xq = midq + (uint64_t)pair * midq_blocks;
     float acc = 0.0f;
     for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_q2_K_q8_K_block(wr + b, xq + b);
+    acc = quarter_warp_sum_f32(acc, lane);
+    if (lane == 0) down_out[(uint64_t)pair * out_dim + row] = acc;
+}
+
+__global__ static void moe_down_iq2_sorted_qwarp32_kernel(
+        float *down_out,
+        const char *down_base,
+        const cuda_block_q8_K *midq,
+        const uint32_t *sorted_pairs,
+        const int32_t *selected,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim,
+        uint32_t n_expert) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    uint32_t pair = sorted_pairs[blockIdx.y];
+    if (row >= out_dim) return;
+    uint32_t tok = pair / n_expert;
+    uint32_t slot = pair - tok * n_expert;
+    int32_t expert_i = selected[(uint64_t)tok * n_expert + slot];
+    if (expert_i < 0) expert_i = 0;
+    const cuda_block_iq2_xxs *wr = (const cuda_block_iq2_xxs *)(down_base + (uint64_t)(uint32_t)expert_i * down_expert_bytes + (uint64_t)row * down_row_bytes);
+    const cuda_block_q8_K *xq = midq + (uint64_t)pair * midq_blocks;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_iq2_xxs_q8_K_block(wr + b, xq + b);
     acc = quarter_warp_sum_f32(acc, lane);
     if (lane == 0) down_out[(uint64_t)pair * out_dim + row] = acc;
 }
@@ -12087,6 +12297,36 @@ __global__ static void moe_down_sorted_p2_qwarp32_kernel(
     if (lane == 0) down_out[(uint64_t)pair * out_dim + row] = acc;
 }
 
+__global__ static void moe_down_iq2_sorted_p2_qwarp32_kernel(
+        float *down_out,
+        const char *down_base,
+        const cuda_block_q8_K *midq,
+        const uint32_t *sorted_pairs,
+        const int32_t *selected,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim,
+        uint32_t n_expert,
+        uint32_t pair_count) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t pair_lane = (threadIdx.x >> 3u) & 1u;
+    uint32_t row = blockIdx.x * 16u + (threadIdx.x >> 4u);
+    uint32_t sorted_idx = blockIdx.y * 2u + pair_lane;
+    if (row >= out_dim || sorted_idx >= pair_count) return;
+    uint32_t pair = sorted_pairs[sorted_idx];
+    uint32_t tok = pair / n_expert;
+    uint32_t slot = pair - tok * n_expert;
+    int32_t expert_i = selected[(uint64_t)tok * n_expert + slot];
+    if (expert_i < 0) expert_i = 0;
+    const cuda_block_iq2_xxs *wr = (const cuda_block_iq2_xxs *)(down_base + (uint64_t)(uint32_t)expert_i * down_expert_bytes + (uint64_t)row * down_row_bytes);
+    const cuda_block_q8_K *xq = midq + (uint64_t)pair * midq_blocks;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_iq2_xxs_q8_K_block(wr + b, xq + b);
+    acc = quarter_warp_sum_f32(acc, lane);
+    if (lane == 0) down_out[(uint64_t)pair * out_dim + row] = acc;
+}
+
 __global__ static void moe_sum_kernel(float *out, const float *down, uint32_t out_dim, uint32_t n_expert, uint32_t n_tokens) {
     uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t n = (uint64_t)n_tokens * out_dim;
@@ -12354,7 +12594,7 @@ static int routed_moe_launch(
         return 0;
     }
     const int q4k_path = (gate_type == 12u && down_type == 12u);
-    const int opt_iq2_path = (gate_type == 16u && down_type == 10u);
+    const int opt_iq2_path = (gate_type == 16u && (down_type == 10u || down_type == 16u));
     int generic_moe = 0;
     if (!q4k_path && !opt_iq2_path) {
         /* fallback covers IQ2_XXS(16)/Q2_K(10) gate/up/down in any combo */
@@ -12449,7 +12689,8 @@ static int routed_moe_launch(
         const uint32_t use_q4_expert_tiles =
             q4k_path && getenv("DS4_CUDA_MOE_NO_Q4_EXPERT_TILES") == NULL;
         const uint32_t use_sorted_pairs = n_tokens > 1u && (!q4k_path || use_q4_expert_tiles);
-        const uint32_t use_expert_tiles = use_sorted_pairs && getenv("DS4_CUDA_MOE_NO_EXPERT_TILES") == NULL;
+        const uint32_t use_expert_tiles = use_sorted_pairs && down_type != 16u &&
+            getenv("DS4_CUDA_MOE_NO_EXPERT_TILES") == NULL;
         const uint32_t expert_tile_m = (!q4k_path && getenv("DS4_CUDA_MOE_TILE4")) ? 4u : 8u;
         const uint32_t write_gate_up = getenv("DS4_CUDA_MOE_WRITE_GATE_UP") != NULL;
         const uint32_t use_p2_sorted = use_sorted_pairs && !q4k_path && getenv("DS4_CUDA_MOE_NO_P2") == NULL;
@@ -12796,6 +13037,16 @@ static int routed_moe_launch(
                         down_row_bytes,
                         midq_blocks,
                         out_dim);
+                } else if (down_type == 16u) {
+                    moe_down_iq2_sum6_qwarp32_kernel<<<sgrid, 256>>>(
+                        (float *)out->ptr,
+                        down_w,
+                        midq,
+                        selected_ptr,
+                        down_expert_bytes,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim);
                 } else {
                     moe_down_sum6_qwarp32_kernel<<<sgrid, 256>>>(
                         (float *)out->ptr,
@@ -12926,33 +13177,73 @@ static int routed_moe_launch(
                 }
             } else if (sorted_pairs && use_p2_sorted) {
                 dim3 p2_dgrid((out_dim + 15u) / 16u, (pair_count + 1u) / 2u, 1);
-                moe_down_sorted_p2_qwarp32_kernel<<<p2_dgrid, 256>>>(
-                    (float *)down->ptr,
-                    down_w,
-                    midq,
-                    sorted_pairs,
-                    selected_ptr,
-                    down_expert_bytes,
-                    down_row_bytes,
-                    midq_blocks,
-                    out_dim,
-                    n_expert,
-                    pair_count);
+                if (down_type == 16u) {
+                    moe_down_iq2_sorted_p2_qwarp32_kernel<<<p2_dgrid, 256>>>(
+                        (float *)down->ptr,
+                        down_w,
+                        midq,
+                        sorted_pairs,
+                        selected_ptr,
+                        down_expert_bytes,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim,
+                        n_expert,
+                        pair_count);
+                } else {
+                    moe_down_sorted_p2_qwarp32_kernel<<<p2_dgrid, 256>>>(
+                        (float *)down->ptr,
+                        down_w,
+                        midq,
+                        sorted_pairs,
+                        selected_ptr,
+                        down_expert_bytes,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim,
+                        n_expert,
+                        pair_count);
+                }
             } else if (!q4k_path && sorted_pairs) {
-                moe_down_sorted_qwarp32_kernel<<<dgrid, 256>>>(
-                    (float *)down->ptr,
-                    down_w,
-                    midq,
-                    sorted_pairs,
-                    selected_ptr,
-                    down_expert_bytes,
-                    down_row_bytes,
-                    midq_blocks,
-                    out_dim,
-                    n_expert);
+                if (down_type == 16u) {
+                    moe_down_iq2_sorted_qwarp32_kernel<<<dgrid, 256>>>(
+                        (float *)down->ptr,
+                        down_w,
+                        midq,
+                        sorted_pairs,
+                        selected_ptr,
+                        down_expert_bytes,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim,
+                        n_expert);
+                } else {
+                    moe_down_sorted_qwarp32_kernel<<<dgrid, 256>>>(
+                        (float *)down->ptr,
+                        down_w,
+                        midq,
+                        sorted_pairs,
+                        selected_ptr,
+                        down_expert_bytes,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim,
+                        n_expert);
+                }
             } else {
                 if (q4k_path) {
                     moe_down_q4K_qwarp32_kernel<<<dgrid, 256>>>(
+                        (float *)down->ptr,
+                        down_w,
+                        midq,
+                        selected_ptr,
+                        down_expert_bytes,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim,
+                        n_expert);
+                } else if (down_type == 16u) {
+                    moe_down_iq2_qwarp32_kernel<<<dgrid, 256>>>(
                         (float *)down->ptr,
                         down_w,
                         midq,
