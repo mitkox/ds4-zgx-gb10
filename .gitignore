@@ -16,3 +16,7 @@ __pycache__/
 /misc/
 .*.swp
 .DS_Store
+/.claude/
+/.fastcontext/
+/agent/
+/AGENTS.md

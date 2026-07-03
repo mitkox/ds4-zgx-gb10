@@ -38717,11 +38717,10 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             *out = e;
             return 0;
         }
-        if (e->backend != DS4_BACKEND_METAL || !ds4_backend_uses_graph(e->backend)) {
+        if (!ds4_backend_uses_graph(e->backend)) {
             fprintf(stderr,
-                    "ds4: GLM 5.2 tensor layout is recognized, but GLM inference is "
-                    "currently Metal-only; use --inspect, --cpu --first-token-test, "
-                    "--metal --metal-graph-test, or limited --metal generation\n");
+                    "ds4: GLM 5.2 inference requires a graph backend (Metal or CUDA); "
+                    "use --metal, --cuda, or --cpu --first-token-test / --inspect\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;

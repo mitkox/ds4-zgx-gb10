@@ -12249,6 +12249,66 @@ __global__ static void moe_down_f32_kernel(
     if (threadIdx.x == 0) down_out[(uint64_t)pair * out_dim + row] = partial[0];
 }
 
+/* Generic streaming-friendly routed-MoE fallback used when the optimized
+ * paths do not cover the quant combo (e.g. GLM all-IQ2_XXS gate/up/down).
+ * Uses f32-activation dequant dots; supports expert types 16 (IQ2_XXS) and
+ * 10 (Q2_K).  Reuses whatever gate/up/down base pointers and selected index
+ * buffer routed_moe_launch resolved (full table or compact streaming cache). */
+__device__ __forceinline__ static float moe_generic_dot_dev(const char *row, uint32_t type, const float *x, uint32_t nb) {
+    if (type == 16u) return dev_iq2_xxs_dot_f32((const cuda_block_iq2_xxs *)row, x, nb);
+    return dev_q2_K_dot_f32((const cuda_block_q2_K *)row, x, nb);
+}
+__device__ __forceinline__ static float moe_generic_silu_dev(float x) {
+    float s = x >= 0.0f ? 1.0f / (1.0f + __expf(-x)) : __expf(x) / (1.0f + __expf(x));
+    return x * s;
+}
+__global__ static void moe_generic_mid_kernel(
+        float *mid, const char *gate_base, const char *up_base, uint32_t gate_type, uint32_t up_type,
+        uint64_t gate_expert_bytes, uint64_t gate_row_bytes, const float *x, const int32_t *selected,
+        const float *weights, uint32_t n_tokens, uint32_t eff_total, uint32_t n_expert,
+        uint32_t expert_in_dim, uint32_t expert_mid_dim, uint64_t mid_token_stride) {
+    uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = (uint64_t)n_tokens * n_expert * expert_mid_dim;
+    if (gid >= total) return;
+    uint32_t row = (uint32_t)(gid % expert_mid_dim);
+    uint64_t tmp = gid / expert_mid_dim;
+    uint32_t e = (uint32_t)(tmp % n_expert);
+    uint32_t tok = (uint32_t)(tmp / n_expert);
+    float outv = 0.0f;
+    int32_t sel = selected[(uint64_t)tok * n_expert + e];
+    if (sel >= 0 && (uint32_t)sel < eff_total) {
+        const float *xr = x + (uint64_t)tok * expert_in_dim;
+        uint32_t nb = expert_in_dim / CUDA_QK_K;
+        const char *gr = gate_base + (uint64_t)sel * gate_expert_bytes + (uint64_t)row * gate_row_bytes;
+        const char *ur = up_base + (uint64_t)sel * gate_expert_bytes + (uint64_t)row * gate_row_bytes;
+        float gate = moe_generic_dot_dev(gr, gate_type, xr, nb);
+        float up = moe_generic_dot_dev(ur, up_type, xr, nb);
+        outv = moe_generic_silu_dev(gate) * up * weights[(uint64_t)tok * n_expert + e];
+    }
+    mid[(uint64_t)tok * mid_token_stride + (uint64_t)e * expert_mid_dim + row] = outv;
+}
+__global__ static void moe_generic_down_kernel(
+        float *out, const char *down_base, uint32_t down_type, uint64_t down_expert_bytes,
+        uint64_t down_row_bytes, const float *mid, const int32_t *selected, uint32_t n_tokens,
+        uint32_t eff_total, uint32_t n_expert, uint32_t expert_mid_dim, uint32_t out_dim,
+        uint64_t mid_token_stride) {
+    uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = (uint64_t)n_tokens * out_dim;
+    if (gid >= total) return;
+    uint32_t row = (uint32_t)(gid % out_dim);
+    uint32_t tok = (uint32_t)(gid / out_dim);
+    uint32_t nb = expert_mid_dim / CUDA_QK_K;
+    float acc = 0.0f;
+    for (uint32_t e = 0; e < n_expert; e++) {
+        int32_t sel = selected[(uint64_t)tok * n_expert + e];
+        if (sel < 0 || (uint32_t)sel >= eff_total) continue;
+        const char *dr = down_base + (uint64_t)sel * down_expert_bytes + (uint64_t)row * down_row_bytes;
+        const float *midp = mid + (uint64_t)tok * mid_token_stride + (uint64_t)e * expert_mid_dim;
+        acc += moe_generic_dot_dev(dr, down_type, midp, nb);
+    }
+    out[(uint64_t)tok * out_dim + row] = acc;
+}
+
 static int routed_moe_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -12276,7 +12336,9 @@ static int routed_moe_launch(
         float clamp,
         const ds4_gpu_tensor *x,
         uint32_t layer_index,
-        uint32_t n_tokens) {
+        uint32_t n_tokens,
+        bool force_resident) {
+    (void)force_resident;
     if (!out || !gate || !up || !mid || !down || !model_map || !selected || !weights || !x ||
         n_tokens == 0 || n_total_expert == 0 || n_expert == 0 ||
         expert_in_dim % CUDA_QK_K != 0 || expert_mid_dim % CUDA_QK_K != 0 ||
@@ -12292,7 +12354,16 @@ static int routed_moe_launch(
         return 0;
     }
     const int q4k_path = (gate_type == 12u && down_type == 12u);
-    if (!q4k_path && (gate_type != 16u || down_type != 10u)) return 0;
+    const int opt_iq2_path = (gate_type == 16u && down_type == 10u);
+    int generic_moe = 0;
+    if (!q4k_path && !opt_iq2_path) {
+        /* fallback covers IQ2_XXS(16)/Q2_K(10) gate/up/down in any combo */
+        if ((gate_type == 16u || gate_type == 10u) && (down_type == 16u || down_type == 10u)) {
+            generic_moe = 1;
+        } else {
+            return 0;
+        }
+    }
     const uint64_t gate_bytes = (uint64_t)n_total_expert * gate_expert_bytes;
     const uint64_t down_bytes = (uint64_t)n_total_expert * down_expert_bytes;
     if (gate_bytes > model_size - gate_offset ||
@@ -12332,6 +12403,25 @@ static int routed_moe_launch(
         ? g_stream_selected_cache.down_ptr
         : cuda_model_range_ptr(model_map, down_offset, down_bytes, "moe_down");
     if (!gate_w || !up_w || !down_w) return 0;
+
+    if (generic_moe) {
+        const uint32_t eff_total = use_stream_selected_cache
+            ? g_stream_selected_cache.compact_count : n_total_expert;
+        const uint64_t mid_stride = (uint64_t)n_expert * expert_mid_dim;
+        const uint64_t mid_total = (uint64_t)n_tokens * n_expert * expert_mid_dim;
+        moe_generic_mid_kernel<<<(uint32_t)((mid_total + 255u) / 256u), 256>>>(
+                (float *)mid->ptr, gate_w, up_w, gate_type, gate_type,
+                gate_expert_bytes, gate_row_bytes,
+                (const float *)x->ptr, selected_ptr, (const float *)weights->ptr,
+                n_tokens, eff_total, n_expert, expert_in_dim, expert_mid_dim, mid_stride);
+        if (!cuda_ok(cudaGetLastError(), "moe generic mid")) return 0;
+        const uint64_t out_total = (uint64_t)n_tokens * out_dim;
+        moe_generic_down_kernel<<<(uint32_t)((out_total + 255u) / 256u), 256>>>(
+                (float *)out->ptr, down_w, down_type, down_expert_bytes, down_row_bytes,
+                (const float *)mid->ptr, selected_ptr, n_tokens, eff_total, n_expert,
+                expert_mid_dim, out_dim, mid_stride);
+        return cuda_ok(cudaGetLastError(), "moe generic down");
+    }
 
     int ok = 1;
     const uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
@@ -12960,7 +13050,7 @@ extern "C" int ds4_gpu_routed_moe_set_selected_override(const int32_t *selected,
     return 1;
 }
 
-extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index) {
+extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index, bool force_resident) {
     return routed_moe_launch(out, gate, up, mid, down, model_map, model_size,
                              gate_offset, up_offset, down_offset,
                              gate_type, down_type,
@@ -12968,7 +13058,7 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
                              down_expert_bytes, down_row_bytes,
                              expert_in_dim, expert_mid_dim, out_dim,
                              selected, weights, n_total_expert, n_expert, clamp, x,
-                             layer_index, 1);
+                             layer_index, 1, force_resident);
 }
 extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index, uint32_t n_tokens, bool *mid_is_f16) {
     if (mid_is_f16) *mid_is_f16 = false;
@@ -12979,7 +13069,7 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tens
                              down_expert_bytes, down_row_bytes,
                              expert_in_dim, expert_mid_dim, out_dim,
                              selected, weights, n_total_expert, n_expert, clamp, x,
-                             layer_index, n_tokens);
+                             layer_index, n_tokens, false);
 }
 extern "C" int ds4_gpu_hc_split_sinkhorn_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *mix, const void *model_map, uint64_t model_size, uint64_t scale_offset, uint64_t base_offset, uint32_t n_hc, uint32_t sinkhorn_iters, float eps) {
     if (!out || !mix || !model_map || n_hc != 4) return 0;
@@ -13297,3 +13387,5 @@ extern "C" int ds4_gpu_matmul_q8_0_hc_expand_tensor(
            ds4_gpu_hc_expand_split_tensor(out_hc, block_out, residual_hc,
                                             split, n_embd, n_hc);
 }
+
+#include "ds4_cuda_glm.inc"
