@@ -3053,9 +3053,15 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             }
             got_thinking = true;
         } else if (!strcmp(key, "reasoning_effort")) {
+            const char *effort_value = p;
+            json_ws(&effort_value);
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);
                 goto bad;
+            }
+            if (strncmp(effort_value, "null", 4) != 0) {
+                got_thinking = true;
+                thinking_enabled = reasoning_effort != DS4_THINK_NONE;
             }
         } else if (!strcmp(key, "think")) {
             if (!json_bool(&p, &thinking_enabled)) {
@@ -3257,10 +3263,18 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
+            got_thinking = true;
+            thinking_enabled = reasoning_effort != DS4_THINK_NONE;
         } else if (!strcmp(key, "reasoning_effort")) {
+            const char *effort_value = p;
+            json_ws(&effort_value);
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);
                 goto bad;
+            }
+            if (strncmp(effort_value, "null", 4) != 0) {
+                got_thinking = true;
+                thinking_enabled = reasoning_effort != DS4_THINK_NONE;
             }
         } else if (!json_skip_value(&p)) {
             free(key);
@@ -4156,7 +4170,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
                 got_thinking = true;
                 /* Responses-API effort of "minimal" / "none" maps to disabled
                  * thinking. Other effort values choose between HIGH and MAX. */
-                if (reasoning_effort == DS4_THINK_NONE) thinking_enabled = false;
+                thinking_enabled = reasoning_effort != DS4_THINK_NONE;
             }
         } else if (!strcmp(key, "previous_response_id") ||
                    !strcmp(key, "conversation"))
@@ -4393,9 +4407,15 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
             }
             got_thinking = true;
         } else if (!strcmp(key, "reasoning_effort")) {
+            const char *effort_value = p;
+            json_ws(&effort_value);
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);
                 goto bad;
+            }
+            if (strncmp(effort_value, "null", 4) != 0) {
+                got_thinking = true;
+                thinking_enabled = reasoning_effort != DS4_THINK_NONE;
             }
         } else if (!strcmp(key, "think")) {
             if (!json_bool(&p, &thinking_enabled)) {
